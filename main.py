@@ -264,15 +264,7 @@ def analyse(ts, vs):
 
 # ---------- entry point ----------
 
-def main(argv):
-    if len(argv) == 3:
-        inp, outp = argv[1], argv[2]
-    else:
-        ind = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-        outd = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-        stem = os.path.splitext(os.path.basename(argv[1] if len(argv) > 1 else argv[0]))[0]
-        inp = os.path.join(ind, stem + ".in")
-        outp = os.path.join(outd, stem + ".out")
+def solve(inp, outp):
     with open(inp, "r", encoding="utf-8") as f:
         d = json.loads(f.read().strip())
     ts, vs = d["timestamps"], d["values"]
@@ -284,6 +276,31 @@ def main(argv):
         onset = round(onset, 4)
     with open(outp, "w", encoding="utf-8") as f:
         f.write(json.dumps({"label": label, "onset_time": onset}, separators=(",", ":")) + "\n")
+
+
+def jobs_for(argv):
+    """(input, output) pairs: an explicit path, a case id, or every .in in the input dir."""
+    ind = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    outd = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    if len(argv) >= 3:
+        return [(argv[1], argv[2])]
+    if len(argv) == 2:
+        name = os.path.basename(argv[1])
+        stem = name[:-3] if name.endswith(".in") else os.path.splitext(name)[0]
+        inp = argv[1] if name.endswith(".in") else os.path.join(ind, stem + ".in")
+        return [(inp, os.path.join(outd, stem + ".out"))]
+    try:
+        names = sorted(f for f in os.listdir(ind) if f.endswith(".in"))
+    except OSError:
+        names = []
+    if not names:
+        names = ["main.in"]
+    return [(os.path.join(ind, f), os.path.join(outd, os.path.splitext(f)[0] + ".out")) for f in names]
+
+
+def main(argv):
+    for inp, outp in jobs_for(argv):
+        solve(inp, outp)
 
 
 if __name__ == "__main__":
