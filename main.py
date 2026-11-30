@@ -110,6 +110,13 @@ def tail_slope(gts, gys):
     return lsq(gts[-k:], gys[-k:])[1]
 
 
+def smooth(gys, k=5):
+    """Running median: keeps a level curve's shape while damping cycle and noise wobble."""
+    n = len(gys)
+    half = k // 2
+    return [median(gys[max(0, i - half):min(n, i + half + 1)]) for i in range(n)]
+
+
 # ---------- onset from raw readings ----------
 
 def sustained_crossing(act, threshold, start_t, need=2, look=3):
@@ -128,16 +135,40 @@ def sustained_crossing(act, threshold, start_t, need=2, look=3):
     return None
 
 
+def onset_at(act, t0):
+    """Snap a time to the midpoint of the adjacent readings that bracket it."""
+    for i, (t, _) in enumerate(act):
+        if t >= t0:
+            return t if i == 0 else 0.5 * (act[i - 1][0] + t)
+    return act[-1][0]
+
+
+def departure(gts, ys, level, hold, start_t=0.0, hold_frac=0.08):
+    """First time the smoothed baseline reaches `level` and stays above `hold`."""
+    n = len(gts)
+    w = max(3, int(hold_frac * n))
+    for k in range(n):
+        if gts[k] < start_t or ys[k] < level:
+            continue
+        if all(y >= hold for y in ys[k:min(n, k + w)]):
+            return gts[k]
+    return None
+
+
 def before_after(act, t_split, lo, hi):
     """Onset for a level shift: best split of the readings inside [lo, hi]."""
     idx = [i for i, (t, _) in enumerate(act) if lo <= t <= hi]
     if len(idx) < 6:
         return None
+    stride = max(1, len(idx) // 60)
     best = None
-    for p in range(3, len(idx) - 2):
+    for p in range(3, len(idx) - 2, stride):
         i = idx[p]
-        left = [act[j][1] for j in idx[:p]]
-        right = [act[j][1] for j in idx[p:]]
+        a, b = idx[max(0, p - 40):p], idx[p:p + 40]
+        left = [act[j][1] for j in a[-24:]]
+        right = [act[j][1] for j in b[:24]]
+        if len(left) < 3 or len(right) < 3:
+            continue
         score = math.log(median(right) / median(left))
         if best is None or score > best[0]:
             best = (score, i)
@@ -175,25 +206,23 @@ def analyse(ts, vs):
     n = len(gts)
     if n < 10:
         return ("insufficient_data", None)
+    ys = smooth(gys)
 
-    pre_early = median(gys[:max(3, n // 4)])          # early baseline (log)
-    end = median(gys[-max(3, n // 8):])               # last stretch (log)
-    pk = max(range(n), key=lambda i: gys[i])
-    peak_t, peak = gts[pk], gys[pk]
-    loc = [y for t, y in zip(gts, gys) if peak_t - 30.0 <= t <= peak_t - 4.0]
-    pre_loc = median(loc) if len(loc) >= 3 else pre_early
+    pre_early = median(ys[:max(3, n // 4)])           # early baseline (log)
+    end = median(ys[-max(3, n // 10):])               # last stretch (log)
+    pk = max(range(n), key=lambda i: ys[i])
+    peak_t, peak = gts[pk], ys[pk]
     end_t = gts[-1]
+    loc = [y for t, y in zip(gts, ys) if peak_t - max(30.0, 0.12 * span) <= t <= peak_t - 4.0]
+    pre_loc = median(loc) if len(loc) >= 3 else pre_early
+    back = [y for t, y in zip(gts, ys) if end_t - 0.26 * span <= t <= end_t - 0.20 * span]
+    back_m = median(back) if back else pre_early
 
-    tail = tail_slope(gts, gys)
-    prior = [y for t, y in zip(gts, gys) if end_t - 28.0 <= t <= end_t - 10.0]
-    prior_m = median(prior) if prior else pre_early
-
-    # 1. sustained rise: keeps climbing through the end
-    rising_tail = tail * 25.0 > math.log(1.20) or (end - prior_m) > math.log(1.25)
-    if end - pre_early > math.log(1.5) and rising_tail and peak_t >= end_t - 0.18 * span:
-        onset = sustained_crossing(act, math.exp(pre_early + math.log(1.2)), gts[0])
-        if onset is None:
-            onset = before_after(act, 0.5 * (gts[0] + end_t), gts[0], end_t)
+    # 1. sustained rise: still climbing at the end of the record
+    if (end - pre_early > math.log(1.30) and end - back_m > math.log(1.18)
+            and (peak_t >= end_t - 0.25 * span or end >= peak - math.log(1.15))):
+        t0 = departure(gts, ys, pre_early + math.log(1.22), pre_early + math.log(1.08))
+        onset = onset_at(act, t0) if t0 is not None else None
         if onset is not None and confirmed(act, onset):
             return ("sustained_rise", onset)
         return ("insufficient_data", None)
@@ -203,31 +232,33 @@ def analyse(ts, vs):
     if uplift > math.log(1.35) and peak_t < end_t - 0.05 * span:
         recovered = (peak - end) / uplift
         if recovered >= 0.45:
-            thr = math.exp(pre_loc + 0.4 * uplift)
-            onset = sustained_crossing(act, thr, max(gts[0], peak_t - 40.0))
+            t0 = departure(gts, ys, pre_loc + 0.38 * uplift, pre_loc + 0.15 * uplift,
+                           start_t=max(gts[0], peak_t - 40.0), hold_frac=0.04)
+            onset = onset_at(act, t0) if t0 is not None else None
             if onset is not None and confirmed(act, onset, spike=True):
                 return ("spike_recovery", onset)
             return ("insufficient_data", None)
 
     # 3. step: an upward shift that holds to the end
-    seg = two_segment(gts, gys)
+    seg = two_segment(gts, ys)
     if seg is not None:
         j, ml, mr, _ = seg
-        if mr - ml > math.log(1.15) and end >= mr - math.log(1.12):
-            pre, post = math.exp(ml), math.exp(mr)
+        if mr - ml > math.log(1.15) and end - ml > math.log(1.13):
             onset = before_after(act, gts[j], gts[max(0, j - 8)], gts[min(n - 1, j + 8)])
             if onset is None:
-                onset = sustained_crossing(act, math.sqrt(pre * post), gts[0])
+                onset = sustained_crossing(act, math.exp(0.5 * (ml + mr)), gts[0])
             if onset is not None and confirmed(act, onset):
                 return ("step_stable", onset)
-            # a departure too late to confirm is a rule-C case
             return ("insufficient_data", None)
 
-    # 4. no real change, unless only the very end departs
-    if end - pre_early > math.log(1.22):
-        onset = sustained_crossing(act, math.exp(pre_early + math.log(1.2)), gts[0])
-        if onset is not None and onset > end_t - 12.0:
+    # 4. a clear departure in the last few days only: rule C / not yet confirmable
+    tail = [(t, v) for t, v in act if t >= end_t - 8.0]
+    base = [v for t, v in act if end_t - 30.0 <= t <= end_t - 10.0]
+    if 1 <= len(tail) <= 8 and len(base) >= 4:
+        if median([v for _, v in tail]) > 1.4 * median(base):
             return ("insufficient_data", None)
+
+    # 5. nothing but drift, cycles and temporary effects
     return ("no_change", None)
 
 
